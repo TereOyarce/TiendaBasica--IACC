@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/payment_gateway.php';
+
 $cookieLifetime = 12 * 60 * 60;
 $sessionLifetime = 24 * 60 * 60;
 $idleTimeout = 12 * 60 * 60;
@@ -123,6 +125,8 @@ $_SESSION['carts'] ??= [];
 $_SESSION['searches'] ??= [];
 $_SESSION['promotions'] ??= [];
 $_SESSION['carts'][$version] ??= [];
+$_SESSION['orders'] ??= [];
+$_SESSION['orders'][$version] ??= [];
 
 setcookie(session_name(), session_id(), [
     'expires' => time() + $cookieLifetime,
@@ -140,9 +144,54 @@ function e(string $value): string
 $csrf = (string) $_SESSION['csrf'];
 $cartKey = (string) $version;
 $cart = &$_SESSION['carts'][$cartKey];
+$orders = &$_SESSION['orders'][$version];
 $error = '';
+$redirectOrder = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (isset($_GET['payment_webhook'])) {
+        header('Content-Type: application/json; charset=utf-8');
+        $secret = FakePaymentGateway::configuredSecret();
+        if ($secret === null) {
+            http_response_code(503);
+            echo json_encode(['error' => 'La pasarela no está configurada.']);
+            exit;
+        }
+
+        $body = file_get_contents('php://input');
+        $signature = is_string($_SERVER['HTTP_X_PAYMENT_SIGNATURE'] ?? null)
+            ? $_SERVER['HTTP_X_PAYMENT_SIGNATURE']
+            : '';
+
+        try {
+            $updatedOrder = FakePaymentGateway::processNotification($body, $signature, $secret, $orders);
+        } catch (InvalidArgumentException) {
+            http_response_code(401);
+            echo json_encode(['error' => 'Notificación o firma no válida.']);
+            exit;
+        } catch (OutOfBoundsException) {
+            http_response_code(404);
+            echo json_encode(['error' => 'Pedido no encontrado.']);
+            exit;
+        } catch (DomainException) {
+            http_response_code(409);
+            echo json_encode(['error' => 'La notificación no coincide con el pedido.']);
+            exit;
+        }
+
+        if ($updatedOrder['status'] === 'approved') {
+            $cart = [];
+            unset($_SESSION['promotions'][$version]);
+        }
+        $_SESSION['last_activity'] = time();
+        session_write_close();
+        echo json_encode([
+            'order_reference' => $updatedOrder['reference'],
+            'status' => $updatedOrder['status'],
+        ]);
+        exit;
+    }
+
     $action = is_string($_POST['action'] ?? null) ? $_POST['action'] : '';
     $postedToken = is_string($_POST['csrf'] ?? null) ? $_POST['csrf'] : '';
 
@@ -186,6 +235,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($cart === []) {
                 http_response_code(400);
                 $error = 'Agrega al menos un producto antes de continuar.';
+            } elseif (FakePaymentGateway::configuredSecret() === null) {
+                http_response_code(503);
+                $error = 'La pasarela ficticia no está configurada. Define PAYMENT_GATEWAY_SECRET (32 caracteres o más) en el entorno del servidor.';
             } else {
                 $checkoutSubtotal = 0;
                 foreach ($cart as $checkoutProductId => $checkoutQuantity) {
@@ -198,12 +250,76 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ? (int) floor($checkoutSubtotal * $scenario['promotion']['discount'] / 100)
                     : 0;
                 $checkoutTotal = $checkoutSubtotal - $checkoutDiscount;
-                $orderReference = strtoupper(bin2hex(random_bytes(4)));
-                $cart = [];
-                unset($_SESSION['promotions'][$version]);
-                $_SESSION['flash'] = 'Compra de demostración completada (pedido ' . $orderReference . '): $'
-                    . number_format($checkoutTotal, 0, ',', '.')
-                    . '. No se realizó ningún cobro.';
+                $orderReference = strtoupper(bin2hex(random_bytes(16)));
+                $payment = FakePaymentGateway::createPayment($orderReference, $checkoutTotal);
+                $orderItems = [];
+                foreach ($cart as $checkoutProductId => $checkoutQuantity) {
+                    if (isset($scenario['products'][$checkoutProductId])) {
+                        $orderItems[] = [
+                            'name' => $scenario['products'][$checkoutProductId]['name'],
+                            'quantity' => $checkoutQuantity,
+                            'unit_price' => $scenario['products'][$checkoutProductId]['price'],
+                        ];
+                    }
+                }
+                $orders[$orderReference] = [
+                    'reference' => $orderReference,
+                    'payment_id' => $payment['payment_id'],
+                    'total' => $checkoutTotal,
+                    'status' => 'pending',
+                    'items' => $orderItems,
+                    'created_at' => time(),
+                    'updated_at' => time(),
+                ];
+                $redirectOrder = $orderReference;
+                $_SESSION['flash'] = 'Pedido creado. Completa el pago en la pasarela ficticia.';
+            }
+        } elseif ($action === 'simulate_payment') {
+            $orderReference = is_string($_POST['order_reference'] ?? null)
+                ? $_POST['order_reference']
+                : '';
+            $outcome = is_string($_POST['payment_outcome'] ?? null)
+                ? $_POST['payment_outcome']
+                : '';
+
+            if (!isset($orders[$orderReference]) || !in_array($outcome, ['approved', 'rejected', 'pending'], true)) {
+                http_response_code(400);
+                $error = 'Pedido o resultado de pago no válido.';
+            } elseif (FakePaymentGateway::configuredSecret() === null) {
+                http_response_code(503);
+                $error = 'La pasarela ficticia no está configurada. Define PAYMENT_GATEWAY_SECRET en el entorno del servidor.';
+            } elseif ($orders[$orderReference]['status'] !== 'pending') {
+                http_response_code(409);
+                $error = 'Este pago ya fue finalizado; crea un nuevo pedido para volver a intentar.';
+            } else {
+                $secret = FakePaymentGateway::configuredSecret();
+                $payment = [
+                    'payment_id' => $orders[$orderReference]['payment_id'],
+                    'order_reference' => $orderReference,
+                    'amount' => $orders[$orderReference]['total'],
+                ];
+                $notification = FakePaymentGateway::createNotification(
+                    $payment,
+                    $outcome,
+                    $secret
+                );
+                $updatedOrder = FakePaymentGateway::processNotification(
+                    $notification['body'],
+                    $notification['signature'],
+                    $secret,
+                    $orders
+                );
+
+                if ($updatedOrder['status'] === 'approved') {
+                    $cart = [];
+                    unset($_SESSION['promotions'][$version]);
+                    $_SESSION['flash'] = 'Pago aprobado. El pedido ' . $orderReference . ' fue confirmado.';
+                } elseif ($updatedOrder['status'] === 'rejected') {
+                    $_SESSION['flash'] = 'Pago rechazado. El carrito se conservó para que puedas intentarlo de nuevo.';
+                } else {
+                    $_SESSION['flash'] = 'Pago pendiente. El pedido se actualizará al recibir una notificación.';
+                }
+                $redirectOrder = $orderReference;
             }
         } else {
             http_response_code(400);
@@ -213,7 +329,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($error === '') {
             $_SESSION['last_activity'] = time();
             session_write_close();
-            header('Location: ?v=' . $version . '#carrito', true, 303);
+            $orderQuery = $redirectOrder !== '' ? '&order=' . rawurlencode($redirectOrder) : '';
+            header('Location: ?v=' . $version . $orderQuery . '#carrito', true, 303);
             exit;
         }
     }
@@ -254,6 +371,8 @@ $promotionApplied = ($_SESSION['promotions'][$version] ?? '') === $scenario['pro
 $discountTotal = $promotionApplied
     ? (int) floor($cartTotal * $scenario['promotion']['discount'] / 100)
     : 0;
+$selectedOrderReference = isset($_GET['order']) && is_string($_GET['order']) ? $_GET['order'] : '';
+$selectedOrder = $orders[$selectedOrderReference] ?? null;
 ?>
 <!doctype html>
 <html lang="es">
@@ -272,6 +391,7 @@ $discountTotal = $promotionApplied
         .muted { color: #536176; } .notice { padding: .75rem; background: #e8f4ff; border-radius: .4rem; }
         .promotion { padding: .9rem 1rem; background: #fff3cd; border: 1px solid #f1d27a; border-radius: .5rem; }
         .error { padding: .75rem; background: #fff0ef; color: #8b1e17; border-radius: .4rem; }
+        .payment-status { padding: .75rem; border-radius: .4rem; background: #edf2f7; }
         li { margin: .45rem 0; } table { width: 100%; border-collapse: collapse; } th, td { padding: .55rem; border-bottom: 1px solid #dce1e8; text-align: left; }
         @media (max-width: 600px) { body { padding: .6rem; } }
     </style>
@@ -290,6 +410,34 @@ $discountTotal = $promotionApplied
 <main>
     <?php if ($flash !== ''): ?><p class="notice" role="status"><?= e($flash) ?></p><?php endif; ?>
     <?php if ($error !== ''): ?><p class="error" role="alert"><?= e($error) ?></p><?php endif; ?>
+
+    <?php if (is_array($selectedOrder)): ?>
+        <section aria-labelledby="payment-title">
+            <h2 id="payment-title">Pasarela ficticia · pedido <?= e($selectedOrder['reference']) ?></h2>
+            <p>Total: <strong>$<?= number_format($selectedOrder['total'], 0, ',', '.') ?></strong></p>
+            <?php if ($selectedOrder['status'] === 'approved'): ?>
+                <p class="payment-status" role="status">Pago exitoso: compra confirmada.</p>
+            <?php elseif ($selectedOrder['status'] === 'rejected'): ?>
+                <p class="error" role="status">Pago rechazado. El carrito sigue disponible para iniciar otro pago.</p>
+            <?php else: ?>
+                <p class="payment-status" role="status">Pago pendiente de confirmación.</p>
+                <form method="post">
+                    <input type="hidden" name="v" value="<?= $version ?>">
+                    <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
+                    <input type="hidden" name="action" value="simulate_payment">
+                    <input type="hidden" name="order_reference" value="<?= e($selectedOrder['reference']) ?>">
+                    <label>Resultado de prueba
+                        <select name="payment_outcome">
+                            <option value="approved">Aprobar pago</option>
+                            <option value="rejected">Rechazar pago</option>
+                            <option value="pending">Mantener pendiente</option>
+                        </select>
+                    </label>
+                    <button type="submit">Enviar notificación de prueba</button>
+                </form>
+            <?php endif; ?>
+        </section>
+    <?php endif; ?>
 
     <aside class="promotion" role="status" aria-live="polite">
         <strong>Promoción activa:</strong> <?= e($scenario['promotion']['message']) ?>
@@ -393,10 +541,10 @@ $discountTotal = $promotionApplied
                 <input type="hidden" name="v" value="<?= $version ?>">
                 <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
                 <input type="hidden" name="action" value="checkout">
-                <button type="submit">Continuar al pago de demostración</button>
+                <button type="submit">Continuar a la pasarela ficticia</button>
             </form>
         <?php endif; ?>
-        <p class="muted">Checkout de demostración: no se solicitan datos de tarjeta ni se realiza un cobro real. Para aceptar pagos, integra una pasarela segura desde el servidor.</p>
+        <p class="muted">Entorno de prueba: la pasarela es simulada, no solicita datos de tarjeta y no realiza cobros reales.</p>
     </section>
 </main>
 <script>
